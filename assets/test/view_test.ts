@@ -764,6 +764,31 @@ describe("View + DOM", function () {
     expect(callback).toHaveBeenCalledTimes(1);
   });
 
+  test.each([
+    ["phx-change does not push", `phx-change='[["dispatch",{"event":"foo"}]]'`],
+    [
+      "phx-target is outside of the view",
+      'phx-change="validate" phx-target="#outside"',
+    ],
+    [
+      "phx-change pushes to a target outside of the view",
+      `phx-change='[["push",{"event":"validate","target":"#outside"}]]'`,
+    ],
+  ])("maybeRecoverForms does not wait for a reply if %s", (_name, attrs) => {
+    liveSocket = new LiveSocket("/live", Socket);
+    const form = `<form id="form" ${attrs}><input name="foo"></form>`;
+    const view = new View(liveViewDOM(form), liveSocket, null, null, null);
+    stubChannel(view);
+    view["joinCount"] = 1;
+    view["formsForRecovery"] = view.getFormsForRecovery();
+    const callback = jest.fn();
+
+    view.maybeRecoverForms(liveViewDOM(form).outerHTML, callback);
+
+    expect(callback).toHaveBeenCalledTimes(1);
+    expect(view["pendingForms"].size).toBe(0);
+  });
+
   test("parses the HTML only once on a first join without child LiveViews", function () {
     liveSocket = new LiveSocket("/live", Socket);
     const el = liveViewDOM();

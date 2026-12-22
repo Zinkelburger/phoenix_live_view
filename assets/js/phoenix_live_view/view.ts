@@ -115,6 +115,7 @@ export default class View {
   private joinCount: number;
   private joinAttempts: number;
   private joinPending: boolean;
+  private joinAckPending: boolean;
   private destroyed: boolean;
   private joinCallback: (onDone?: () => void) => void;
   private stopCallback: () => void;
@@ -188,6 +189,8 @@ export default class View {
     this.joinCount = this.parent ? this.parent.joinCount - 1 : 0;
     this.joinAttempts = 0;
     this.joinPending = true;
+    // true until a child told its parent that it joined
+    this.joinAckPending = this.parent !== null;
     this.destroyed = false;
     this.joinCallback = function (onDone) {
       onDone && onDone();
@@ -515,7 +518,12 @@ export default class View {
       this.joinCount++;
       this.joinAttempts = 0;
 
+      const joinCount = this.joinCount;
       this.maybeRecoverForms(html, () => {
+        // the reply can navigate away, or arrive after a rejoin
+        if (this.isDestroyed() || this.joinCount !== joinCount) {
+          return;
+        }
         this.onJoinComplete(resp, html, streams, events);
       });
     });
@@ -532,8 +540,15 @@ export default class View {
   onJoinComplete({ live_patch }, html, streams, events) {
     // In order to provide a better experience, we want to join
     // all LiveViews first and only then apply their patches.
-    if (this.joinCount > 1 || (this.parent && !this.parent.isJoinPending())) {
+    // This includes a child that crashed and rejoined in the meantime.
+    if (this.parent ? !this.parent.isJoinPending() : this.joinCount > 1) {
       return this.applyJoinPatch(live_patch, html, streams, events);
+    }
+    if (this.joinCount > 1) {
+      // operations from before the crash are outdated
+      this.root.pendingJoinOps = this.root.pendingJoinOps.filter(
+        ([view]) => view !== this,
+      );
     }
 
     // One downside of this approach is that we need to find phxChildren
@@ -644,6 +659,8 @@ export default class View {
     this.execNewMounted();
 
     this.joinPending = false;
+    // the next rejoin can try to recover all forms again
+    this.pendingForms.clear();
     this.liveSocket.dispatchEvents(events);
     this.applyPendingUpdates();
 
@@ -943,7 +960,12 @@ export default class View {
     return this.joinPending;
   }
 
-  ackJoin(_child) {
+  ackJoin(child) {
+    // a child that rejoins must not be counted twice
+    if (!child.joinAckPending) {
+      return;
+    }
+    child.joinAckPending = false;
     this.childJoins--;
 
     if (this.childJoins === 0) {
@@ -1426,7 +1448,10 @@ export default class View {
 
   onError(reason) {
     this.onClose(reason);
-    if (this.liveSocket.isConnected()) {
+    if (!this.liveSocket.isConnected()) {
+      // the recovery was interrupted, but it did not crash the view
+      this.pendingForms.clear();
+    } else {
       this.log("error", () => ["view crashed", reason], {
         code: "view.crashed",
         level: "error",
@@ -2622,12 +2647,16 @@ export default class View {
     const phxTarget = newForm.getAttribute(this.binding("target")) || newForm;
     const phxEvent =
       newForm.getAttribute(this.binding(PHX_AUTO_RECOVER)) ||
-      newForm.getAttribute(this.binding("change"));
+      newForm.getAttribute(this.binding("change"))!;
     const inputs = Array.from(oldForm.elements).filter(
       (el) =>
         DOM.isFormAssociated(el) && el.name && !el.hasAttribute(phxChange),
     ) as Array<FormInputLike>;
-    if (inputs.length === 0) {
+    const commands: [string, any][] = phxEvent.startsWith("[")
+      ? JSON.parse(phxEvent)
+      : [["push", { event: phxEvent }]];
+    // without a push, there is nothing to recover, so we don't run the commands again
+    if (inputs.length === 0 || !commands.some(([kind]) => kind === "push")) {
       callback();
       return;
     }
@@ -2641,21 +2670,28 @@ export default class View {
     // because this is not the case when we recover forms, we provide the first input we find
     const input = inputs.find((el) => el.type !== "hidden") || inputs[0];
 
-    // in the case that there are multiple targets, we count the number of pending recovery events
+    // there can be multiple pushes and targets, so we count the number of pending recovery events
     // and only call the callback once all events have been processed
     let pending = 0;
-    // withinTargets(phxTarget, callback, dom, viewEl)
-    this.withinTargets(
-      phxTarget,
-      (targetView, targetCtx) => {
-        const cid = this.targetComponentID(newForm, targetCtx);
-        pending++;
-        let e = new CustomEvent("phx:form-recovery", {
-          detail: { sourceElement: oldForm },
-        });
-        JS.exec(e, "change", phxEvent, this, input, [
-          "push",
-          {
+    const exec = (command, defaultArgs = {}) => {
+      const e = new CustomEvent("phx:form-recovery", {
+        detail: { sourceElement: oldForm },
+      });
+      JS.exec(e, "change", [command], this, input, ["push", defaultArgs]);
+    };
+    commands.forEach((command) => {
+      const [kind, args] = command;
+      if (kind !== "push") {
+        return exec(command);
+      }
+      this.withinTargets(
+        args.target || phxTarget,
+        (targetView, targetCtx) => {
+          const cid = this.targetComponentID(newForm, targetCtx, {
+            target: args.target,
+          });
+          pending++;
+          exec(command, {
             _target: input.name,
             targetView,
             targetCtx,
@@ -2666,11 +2702,15 @@ export default class View {
                 callback();
               }
             },
-          },
-        ]);
-      },
-      templateDom,
-    );
+          });
+        },
+        templateDom,
+      );
+    });
+    // all targets can be outside of this view
+    if (pending === 0) {
+      callback();
+    }
   }
 
   pushLinkPatch(e, href, targetEl, callback) {
