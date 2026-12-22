@@ -1,6 +1,7 @@
 import { type Socket } from "phoenix";
 
 import {
+  CHECKABLE_INPUTS,
   BINDING_PREFIX,
   CONSECUTIVE_RELOADS,
   DEFAULTS,
@@ -2022,9 +2023,21 @@ export default class LiveSocket {
           type: type,
         });
 
+        // The join patch keeps the value of a focused input, so it can wait for its
+        // debounce. A checkbox would be reset, so we need to recover it.
+        const owner = this.owner(dispatcher!);
+        if (
+          (!owner || owner.isJoinPending()) &&
+          CHECKABLE_INPUTS.includes(input.type!)
+        ) {
+          DOM.putPrivate(input, PHX_HAS_FOCUSED, true);
+        }
+
         this.debounce(input, e, type, () => {
+          // A nested LiveView has no view until it joined. The event cannot be
+          // pushed, but we still need to know about it to recover the form.
+          DOM.putPrivate(input, PHX_HAS_FOCUSED, true);
           this.withinOwners(dispatcher, (view) => {
-            DOM.putPrivate(input, PHX_HAS_FOCUSED, true);
             JS.exec(e, "change", phxEvent, view, input, [
               "push",
               { _target: input.name, dispatcher: dispatcher },
@@ -2061,22 +2074,25 @@ export default class LiveSocket {
     const defaultDebounce = this.defaults.debounce.toString();
     const defaultThrottle = this.defaults.throttle.toString();
 
-    this.withinOwners(el, (view) => {
-      const asyncFilter = () =>
-        !view.isDestroyed() && document.body.contains(el);
-      DOM.debounce(
-        el,
-        event,
-        phxDebounce,
-        defaultDebounce,
-        phxThrottle,
-        defaultThrottle,
-        asyncFilter,
-        () => {
-          callback();
-        },
-      );
-    });
+    const view = this.owner(el);
+    // form input is also tracked before a nested LiveView joined
+    if (!view && eventType !== "input" && eventType !== "change") {
+      return;
+    }
+    const asyncFilter = () =>
+      !(view && view.isDestroyed()) && document.body.contains(el);
+    DOM.debounce(
+      el,
+      event,
+      phxDebounce,
+      defaultDebounce,
+      phxThrottle,
+      defaultThrottle,
+      asyncFilter,
+      () => {
+        callback();
+      },
+    );
   }
 
   /** @internal */

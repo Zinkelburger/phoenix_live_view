@@ -13,6 +13,11 @@ const child = (id, parentId, content = "") =>
 const input = (id) =>
   document.getElementById(`input-${id}`) as HTMLInputElement;
 
+const type = (id, value) => {
+  input(id).value = value;
+  input(id).dispatchEvent(new Event("input", { bubbles: true }));
+};
+
 // runs the callbacks of all resolved promises
 const flush = () => new Promise((resolve) => setTimeout(resolve));
 
@@ -225,5 +230,241 @@ describe("form recovery", () => {
     expect(views.root.isJoinPending()).toBe(false);
     expect(views.child.isJoinPending()).toBe(false);
     expect(document.getElementById("grandchild")!.textContent).toBe("joined");
+  });
+
+  describe("on the first join", () => {
+    test("tries again after the connection was lost during recovery", async () => {
+      deadRender(form("root"));
+      type("root", "typed");
+      join("root", form("root"));
+      expect(values()).toEqual(["root=typed"]);
+
+      disconnect();
+      join("root", form("root"));
+      expect(values()).toEqual(["root=typed", "root=typed"]);
+      await pushes[1].reply({ diff: { s: [form("root", "typed")] } });
+      expect(views.root.isJoinPending()).toBe(false);
+      expect(input("root").value).toBe("typed");
+    });
+
+    test("recovers again on a later rejoin after recovery crashed the view", async () => {
+      deadRender(form("root"));
+      type("root", "typed");
+      join("root", form("root"));
+
+      crash("root");
+      join("root", form("root"));
+      // abandoned, as it would crash again
+      expect(values()).toEqual(["root=typed"]);
+      expect(views.root.isJoinPending()).toBe(false);
+
+      type("root", "later");
+      crash("root");
+      join("root", form("root"));
+      expect(values()).toEqual(["root=typed", "root=later", "root=later"]);
+    });
+
+    test("does not run JS commands without a push again", () => {
+      const commands = JSON.stringify([
+        ["dispatch", { event: "changed", to: "#outside" }],
+      ]);
+      const html = `<form id="form" phx-change='${commands}'><input id="input-root" name="root"></form>`;
+      deadRender(html);
+      document.body.insertAdjacentHTML("beforeend", '<div id="outside"></div>');
+      const listener = jest.fn();
+      document.getElementById("outside")!.addEventListener("changed", listener);
+      type("root", "typed");
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      join("root", html);
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(views.root.isJoinPending()).toBe(false);
+    });
+
+    describe.each(["root", "child"])("debounce in a %s view", (id) => {
+      const html = (debounce) =>
+        `<form id="form" phx-change="validate"><input id="input-${id}" name="${id}" phx-debounce="${debounce}"></form>`;
+
+      const render = (content) =>
+        deadRender(id === "root" ? content : child("child", "root", content));
+
+      const joinAll = (content) => {
+        if (id === "child") {
+          join("root", child("child", "root"));
+        }
+        join(id, content);
+      };
+
+      test("an input that waits for blur is pushed once, on blur", () => {
+        render(html("blur"));
+        input(id).focus();
+        type(id, "typed");
+        joinAll(html("blur"));
+        expect(values()).toEqual([]);
+        expect(input(id).value).toBe("typed");
+
+        input(id).blur();
+        expect(values()).toEqual([`${id}=typed`]);
+      });
+
+      test("an input that waits for a timer is pushed once, after the timer", () => {
+        jest.useFakeTimers();
+        render(html(500));
+        input(id).focus();
+        type(id, "typed");
+        joinAll(html(500));
+        expect(values()).toEqual([]);
+
+        jest.advanceTimersByTime(1000);
+        expect(values()).toEqual([`${id}=typed`]);
+      });
+
+      test("an input is recovered if its debounce ended before the join", () => {
+        jest.useFakeTimers();
+        render(html(500));
+        input(id).focus();
+        type(id, "typed");
+        input(id).blur();
+        joinAll(html(500));
+        expect(values()).toEqual([`${id}=typed`]);
+
+        jest.advanceTimersByTime(1000);
+        expect(values()).toEqual([`${id}=typed`]);
+      });
+    });
+
+    test("runs other JS commands only once", () => {
+      const commands = JSON.stringify([
+        ["dispatch", { event: "changed", to: "#outside" }],
+        ["push", { event: "validate" }],
+      ]);
+      const html = `<form id="form" phx-change='${commands}'><input id="input-root" name="root"></form>`;
+      deadRender(html);
+      document.body.insertAdjacentHTML("beforeend", '<div id="outside"></div>');
+      const listener = jest.fn();
+      document.getElementById("outside")!.addEventListener("changed", listener);
+      type("root", "typed");
+      join("root", html);
+      expect(values()).toEqual(["root=typed"]);
+      expect(listener).toHaveBeenCalledTimes(1);
+    });
+
+    test("recovers the value of an input with its own phx-change", () => {
+      const html = `<form id="form" phx-change="validate"><input id="input-root" name="root" phx-change="own"><input name="other"></form>`;
+      deadRender(html);
+      type("root", "typed");
+      join("root", html);
+      expect(pushes.map(({ event, value }) => [event, value])).toEqual([
+        ["validate", "root=typed&_unused_other=&other="],
+      ]);
+    });
+
+    test("does not recover unused forms if the first join is interrupted", () => {
+      const html = form("root") + form("unused");
+      deadRender(html);
+      type("root", "typed");
+      join("root", html);
+      disconnect();
+      join("root", html);
+      expect(values()).toEqual(["root=typed", "root=typed"]);
+    });
+
+    test("does not recover a form that was reset before the child joined", () => {
+      deadRender(child("child", "root", form("child")));
+      type("child", "typed");
+      join("root", child("child", "root"));
+      input("child").form!.reset();
+      join("child", form("child"));
+      expect(pushes).toEqual([]);
+    });
+
+    test("recovers input made while a crashed child rejoins", () => {
+      deadRender(child("child", "root") + child("slow", "root"));
+      document.getElementById("child")!.innerHTML = form("child");
+      join("root", child("child", "root") + child("slow", "root"));
+      join("child", form("child"));
+      crash("child");
+      type("child", "typed");
+      join("child", form("child"));
+      expect(values()).toEqual(["child=typed"]);
+    });
+
+    test("recovers a debounced checkbox", () => {
+      jest.useFakeTimers();
+      const html = `<form id="form" phx-change="validate"><input type="checkbox" id="input-root" name="root" phx-debounce="500"></form>`;
+      deadRender(html);
+      input("root").checked = true;
+      input("root").dispatchEvent(new Event("input", { bubbles: true }));
+      join("root", html);
+      expect(values()).toEqual(["root=on"]);
+    });
+
+    test("recovers input made after the root joined, but before the child", () => {
+      deadRender(child("child", "root", form("child")));
+      type("child", "te");
+      join("root", child("child", "root"));
+      type("child", "test");
+      join("child", form("child"));
+      expect(values()).toEqual(["child=test"]);
+    });
+
+    test("pushes input made while a joined child waits for its sibling", async () => {
+      deadRender(child("child", "root", form("child")) + child("slow", "root"));
+      join("root", child("child", "root") + child("slow", "root"));
+      join("child", form("child"));
+
+      type("child", "typed");
+      expect(values()).toEqual(["child=typed"]);
+      await pushes[0].reply({ diff: { s: [form("child", "typed")] } });
+
+      join("slow", "");
+      expect(views.root.isJoinPending()).toBe(false);
+      expect(input("child").value).toBe("typed");
+    });
+
+    test("pushes input made while the form of a child is recovered", async () => {
+      deadRender(child("child", "root", form("child")));
+      type("child", "te");
+      join("root", child("child", "root"));
+      join("child", form("child"));
+      type("child", "test");
+      expect(values()).toEqual(["child=te", "child=test"]);
+
+      await pushes[0].reply({ diff: { s: [form("child", "te")] } });
+      await pushes[1].reply({ diff: { s: [form("child", "test")] } });
+      expect(views.root.isJoinPending()).toBe(false);
+      expect(input("child").value).toBe("test");
+    });
+
+    test("a child that crashes while its own child joins does not block the root", async () => {
+      const childHTML = form("child") + child("grandchild", "child");
+      deadRender(child("child", "root", childHTML));
+      type("child", "typed");
+      join("root", child("child", "root"));
+      join("child", childHTML);
+      await pushes[0].reply();
+      const firstGrandchild = views.grandchild;
+      crash("child");
+
+      join("child", childHTML);
+      await pushes[1].reply();
+      expect(views.grandchild).not.toBe(firstGrandchild);
+      expect(views.root.isJoinPending()).toBe(true);
+      join("grandchild", "joined");
+
+      expect(views.root.isJoinPending()).toBe(false);
+      expect(views.child.isJoinPending()).toBe(false);
+      expect(document.getElementById("grandchild")!.textContent).toBe("joined");
+    });
+
+    test("a destroyed child does not stay bound to its element", () => {
+      deadRender(child("child", "root") + child("slow", "root"));
+      join("root", child("child", "root") + child("slow", "root"));
+      join("child", "");
+      views.child.destroy();
+
+      const el = document.getElementById("child")!;
+      expect(() => new View(el, liveSocket, views.root)).not.toThrow();
+    });
   });
 });

@@ -228,7 +228,8 @@ By default, all forms marked with `phx-change` and having `id`
 attribute will recover input values automatically after the user has
 reconnected or the LiveView has remounted after a crash. This is
 achieved by the client triggering the same `phx-change` to the server
-as soon as the mount has been completed.
+as soon as the mount has been completed. The same applies to input made
+while the LiveView connects for the first time, after the JavaScript has loaded.
 
 **Note:** if you want to see form recovery working in development, please
 make sure to disable live reloading in development by commenting out the

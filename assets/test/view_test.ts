@@ -659,6 +659,14 @@ describe("View + DOM", function () {
     expect(view.joinCount).toBe(0);
     expect(Object.keys(view.getFormsForRecovery()).length).toBe(0);
 
+    // on the first join, only forms with input events are recovered
+    const input = view.el.querySelector("input");
+    input.value = "restored by the browser";
+    expect(Object.keys(view.getFormsForRecovery()).length).toBe(0);
+    DOM.putPrivate(input, PHX_HAS_FOCUSED, true);
+    expect(Object.keys(view.getFormsForRecovery()).length).toBe(1);
+    DOM.deletePrivate(input, PHX_HAS_FOCUSED);
+
     view.joinCount++;
     expect(Object.keys(view.getFormsForRecovery()).length).toBe(1);
 
@@ -3109,7 +3117,7 @@ describe("View + Component", function () {
       { _target: "user[first_name]" },
     );
     // we have to set this manually since it's set by a change event that would require more plumbing with the liveSocket in the test to hook up
-    DOM.putPrivate(first_name, "phx-has-focused", true);
+    DOM.putPrivate(first_name, PHX_HAS_FOCUSED, true);
     view.pushInput(first_name, el, null, "validate", {
       _target: first_name.name,
     });

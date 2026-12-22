@@ -2,6 +2,39 @@ import { test, expect } from "../test-fixtures";
 import { syncLV, evalLV, evalPlug, attributeMutations } from "../utils";
 import querystring from "node:querystring";
 
+// holds back all joins until releaseJoin is called;
+// releaseRootJoin only lets the first one through
+const holdJoin = async (page) => {
+  let released = false;
+  const held = [];
+  const events = [];
+  const releaseJoin = () => {
+    released = true;
+    held.forEach((resolve) => resolve());
+  };
+  const releaseRootJoin = async () => {
+    await expect.poll(() => held.length).toBe(1);
+    held[0]();
+    // now the child is waiting
+    await expect.poll(() => held.length).toBe(2);
+  };
+  await page.routeWebSocket(/\/live\/websocket/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage(async (payload) => {
+      if (
+        !released &&
+        typeof payload === "string" &&
+        payload.includes('"phx_join"')
+      ) {
+        await new Promise((resolve) => held.push(resolve));
+      }
+      events.push({ type: "sent", payload });
+      server.send(payload);
+    });
+  });
+  return { releaseJoin, releaseRootJoin, events };
+};
+
 for (const path of ["/form/nested", "/form"]) {
   // see also https://github.com/phoenixframework/phoenix_live_view/issues/1759
   // https://github.com/phoenixframework/phoenix_live_view/issues/2993
@@ -201,6 +234,91 @@ for (const path of ["/form/nested", "/form"]) {
           await expect(page.locator(".phx-loading")).toHaveCount(0);
           await expect(page.locator("input[name=b]")).toHaveValue("test");
         });
+
+        // the content of a portal is not visible until the LiveView is connected
+        if (additionalParams !== "portal") {
+          test("input before the first join is recovered", async ({ page }) => {
+            const { releaseJoin, events } = await holdJoin(page);
+            await page.goto(path + "?" + additionalParams);
+            await page.locator("input[name=b]").fill("test");
+            await page.locator("input[name=f]").fill("outside");
+            await page.locator("select[name=d]").selectOption("bar");
+            await page.locator("input[name=c]").fill("hello world");
+            await page.locator("input[name=c]").blur();
+            await expect(page.locator(".phx-connected")).toHaveCount(0);
+
+            releaseJoin();
+            await syncLV(page);
+
+            await expect(page.locator("input[name=b]")).toHaveValue("test");
+            await expect(page.locator("input[name=c]")).toHaveValue(
+              "hello world",
+            );
+            await expect(page.locator("select[name=d]")).toHaveValue("bar");
+            await expect(page.locator("input[name=f]")).toHaveValue("outside");
+            expect(formPayload(events)).toEqual({
+              _unused_a: "",
+              a: "foo",
+              b: "test",
+              c: "hello world",
+              d: "bar",
+              _unused_e: "",
+              e: "",
+              f: "outside",
+            });
+          });
+
+          for (const [name, params] of [
+            [
+              "phx-change does not push",
+              {
+                "phx-change": JSON.stringify([["dispatch", { event: "foo" }]]),
+              },
+            ],
+            // exists in the document, but not inside the LiveView
+            ["phx-target is outside of the LiveView", { "phx-target": "body" }],
+            // there is no matching handle_event
+            ["the LiveView crashes", { "phx-change": "crash" }],
+          ]) {
+            test(`input before the first join does not block it when ${name}`, async ({
+              page,
+            }) => {
+              const { releaseJoin } = await holdJoin(page);
+              await page.goto(
+                `${path}?${additionalParams}&${querystring.stringify(params)}`,
+              );
+              await page.locator("input[name=b]").fill("test");
+              await page.locator("input[name=b]").blur();
+
+              releaseJoin();
+              await syncLV(page);
+              await expect(page.locator(".phx-loading")).toHaveCount(0);
+              await expect(page.locator("input[name=b]")).toHaveValue("bar");
+            });
+          }
+
+          if (path === "/form/nested") {
+            test("input between the join of the parent and the child is recovered", async ({
+              page,
+            }) => {
+              const { releaseJoin, releaseRootJoin } = await holdJoin(page);
+              await page.goto(path + "?" + additionalParams);
+              await page.locator("input[name=b]").fill("te");
+              await releaseRootJoin();
+              await page.locator("input[name=b]").pressSequentially("st");
+              await page.locator("input[name=c]").fill("hello world");
+              await page.locator("input[name=c]").blur();
+
+              releaseJoin();
+              await syncLV(page);
+              await expect(page.locator(".phx-loading")).toHaveCount(0);
+              await expect(page.locator("input[name=b]")).toHaveValue("test");
+              await expect(page.locator("input[name=c]")).toHaveValue(
+                "hello world",
+              );
+            });
+          }
+        }
 
         test("does not recover when form is missing id", async ({ page }) => {
           await page.goto(`${path}?no-id&${additionalParams}`);
@@ -893,3 +1011,37 @@ function formPayload(events) {
   const parsed = JSON.parse(event.payload);
   return querystring.parse(parsed[4].value);
 }
+
+test("values restored by the browser are not recovered on the first join", async ({
+  page,
+}) => {
+  await page.goto("/form");
+  await syncLV(page);
+  await page.locator("input[name=b]").fill("test");
+  await page.locator("input[name=b]").blur();
+  await syncLV(page);
+
+  const { releaseJoin, events } = await holdJoin(page);
+  // Firefox restores the value on reload
+  await page.reload();
+  releaseJoin();
+  await syncLV(page);
+
+  await expect(page.locator("input[name=b]")).toHaveValue("bar");
+  expect(events.filter((e) => e.payload.includes("validate"))).toEqual([]);
+});
+
+test("input is not recovered into another page on live navigation", async ({
+  page,
+}) => {
+  await page.goto("/form?b=first");
+  await syncLV(page);
+  await page.locator("input[name=b]").fill("typed on first");
+  await page.locator("input[name=b]").blur();
+  await syncLV(page);
+
+  await page.evaluate(() => window.liveSocket.js().navigate("/form?b=second"));
+  await expect(page).toHaveURL("/form?b=second");
+  await syncLV(page);
+  await expect(page.locator("input[name=b]")).toHaveValue("second");
+});

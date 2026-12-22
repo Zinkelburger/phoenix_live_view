@@ -116,6 +116,7 @@ export default class View {
   private joinAttempts: number;
   private joinPending: boolean;
   private joinAckPending: boolean;
+  private joinPatched: boolean;
   private destroyed: boolean;
   private joinCallback: (onDone?: () => void) => void;
   private stopCallback: () => void;
@@ -191,6 +192,9 @@ export default class View {
     this.joinPending = true;
     // true until a child told its parent that it joined
     this.joinAckPending = this.parent !== null;
+    // false until the page shows the result of a join. The first join can take
+    // multiple attempts, if the view crashes or the connection is lost.
+    this.joinPatched = false;
     this.destroyed = false;
     this.joinCallback = function (onDone) {
       onDone && onDone();
@@ -274,6 +278,11 @@ export default class View {
     this.activeUploaders.forEach((uploader) => uploader.cancel());
     this.activeUploaders.clear();
     DOM.deletePrivate(this.el, "view");
+    // while joining, a child can be bound to two elements, see onJoin
+    const docEl = DOM.byId(this.id);
+    if (docEl && DOM.private(docEl, "view") === this) {
+      DOM.deletePrivate(docEl, "view");
+    }
     delete this.root.children![this.id];
     if (this.parent) {
       delete this.root.children![this.parent.id][this.id];
@@ -471,7 +480,22 @@ export default class View {
     this.joinPending = true;
     this.flash = null;
     if (this.root === this) {
-      this.formsForRecovery = this.getFormsForRecovery();
+      this.formsForRecovery = this.getFormsForRecovery(!this.joinPatched);
+    } else if (!this.joinPatched && this.parent!.isJoinPending()) {
+      // the page is not patched yet, so the user could still change the forms
+      // of this view after the root joined
+      const forms = this.root.formsForRecovery;
+      DOM.all(document, `#${CSS.escape(this.id)} form`, (form) => {
+        delete forms[form.id];
+      });
+      Object.assign(forms, this.getFormsForRecovery(true));
+      // from now on, we can push events. We are still bound to an element inside
+      // the HTML of the parent, so we also need to bind the one in the document.
+      // On live navigation, that one belongs to the old page.
+      const docEl = this.root.el.isConnected && DOM.byId(this.id);
+      if (docEl) {
+        DOM.putPrivate(docEl, "view", this);
+      }
     }
     if (this.isMain()) {
       if (window.history.state === null) {
@@ -540,7 +564,8 @@ export default class View {
   onJoinComplete({ live_patch }, html, streams, events) {
     // In order to provide a better experience, we want to join
     // all LiveViews first and only then apply their patches.
-    // This includes a child that crashed and rejoined in the meantime.
+    // This includes a child that crashed and rejoined in the meantime, for
+    // example during form recovery.
     if (this.parent ? !this.parent.isJoinPending() : this.joinCount > 1) {
       return this.applyJoinPatch(live_patch, html, streams, events);
     }
@@ -659,6 +684,7 @@ export default class View {
     this.execNewMounted();
 
     this.joinPending = false;
+    this.joinPatched = true;
     // the next rejoin can try to recover all forms again
     this.pendingForms.clear();
     this.liveSocket.dispatchEvents(events);
@@ -832,7 +858,7 @@ export default class View {
   maybeRecoverForms(html, callback) {
     const phxChange = this.binding("change");
     const oldForms = this.root.formsForRecovery;
-    // with no forms to recover (always the case on the first join), we can
+    // with no forms to recover (usually the case on the first join), we can
     // skip parsing the HTML, which is expensive for large pages
     if (Object.keys(oldForms).length === 0) {
       return callback();
@@ -2682,7 +2708,8 @@ export default class View {
     commands.forEach((command) => {
       const [kind, args] = command;
       if (kind !== "push") {
-        return exec(command);
+        // before the first join, the other commands already ran on input
+        return this.joinPatched && exec(command);
       }
       this.withinTargets(
         args.target || phxTarget,
@@ -2752,7 +2779,7 @@ export default class View {
     });
   }
 
-  getFormsForRecovery() {
+  getFormsForRecovery(isFirstJoin = this.joinCount === 0) {
     // Form recovery is complex in LiveView:
     // We want to support nested LiveViews and also provide a good user experience.
     // Therefore, when the channel rejoins, we copy all forms that are eligible for
@@ -2766,7 +2793,13 @@ export default class View {
     // from JS commands (phx-change={JS.push("event", value: ..., target: ...)}),
     // as well as view.pushInput, which expects DOM elements.
 
-    if (this.joinCount === 0) {
+    // On the first join, the server just rendered the same forms, so we only
+    // recover those with input events, as they could not be pushed yet.
+
+    // On live navigation, the new view joins while the old page is still in the
+    // document under the same id. Those forms belong to the old page.
+    // We check the root, as child views are not bound to the real element yet.
+    if (isFirstJoin && !this.root.el.isConnected) {
       return {};
     }
 
@@ -2782,6 +2815,11 @@ export default class View {
       .filter(
         (form) =>
           form.getAttribute(this.binding(PHX_AUTO_RECOVER)) !== "ignore",
+      )
+      .filter(
+        (form) =>
+          !isFirstJoin ||
+          Array.from(form.elements).some((el) => DOM.isUsedInput(el)),
       )
       .map((form) => {
         // We need to clone the whole form, as relying on form.elements can lead to

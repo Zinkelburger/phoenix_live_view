@@ -165,7 +165,7 @@ for type <- [FormLive, FormLiveNested] do
         phx-change={@params["phx-change"]}
         phx-auto-recover={@params["phx-auto-recover"]}
         phx-no-unused-field={@params["phx-no-unused-field-form"]}
-        phx-target={assigns[:"phx-target"]}
+        phx-target={@params["phx-target"] || assigns[:"phx-target"]}
         class="myformclass"
       >
         <fieldset disabled={@params["disabled-fieldset"]}>
